@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from html import escape
+from math import exp, sqrt, tanh
+from statistics import mean, pvariance
 from time import sleep
 
 import streamlit as st
@@ -13,8 +15,8 @@ import streamlit as st
 class DemoCase:
     target: str
     article: str
-    baseline_biased: int
-    enhanced_biased: int
+    target_vector: tuple[float, ...]
+    context_vector: tuple[float, ...]
     reading: str
 
 
@@ -31,6 +33,16 @@ class ArticleContext:
         return len(self.before) + len(self.after)
 
 
+@dataclass(frozen=True)
+class FusionTrace:
+    projected: tuple[float, ...]
+    gate: tuple[float, ...]
+    residual: tuple[float, ...]
+    mean: float
+    variance: float
+    fused: tuple[float, ...]
+
+
 EXAMPLES = {
     "Biased example": DemoCase(
         target="The mayor’s reckless decision devastated the community, critics said.",
@@ -40,8 +52,8 @@ EXAMPLES = {
             "The mayor’s office said the changes were intended to reduce costs. "
             "City council members are expected to review the plan next month."
         ),
-        baseline_biased=76,
-        enhanced_biased=76,
+        target_vector=(1.15, 0.75, 0.25),
+        context_vector=(1.00, 0.50, -0.25),
         reading=(
             "Both demo outputs are Biased. The target contains evaluative wording, "
             "including ‘reckless’ and ‘devastated’."
@@ -55,8 +67,8 @@ EXAMPLES = {
             "The plan allocates funds for road maintenance and public transit. "
             "Officials said implementation will begin next month."
         ),
-        baseline_biased=29,
-        enhanced_biased=29,
+        target_vector=(-0.90, -0.35, -1.10),
+        context_vector=(-0.25, 0.00, 0.75),
         reading="Both demo outputs are Non-biased. The target reports a vote in factual terms.",
     ),
     "Attribution in context": DemoCase(
@@ -67,11 +79,11 @@ EXAMPLES = {
             "That was how the resident, who said she had missed two buses, described the change. "
             "The transport office reported that the rest of the routes ran on schedule."
         ),
-        baseline_biased=74,
-        enhanced_biased=36,
+        target_vector=(1.05, 0.70, 0.90),
+        context_vector=(-0.75, 0.50, -0.50),
         reading=(
             "The target alone reads as an evaluative statement. The following sentence "
-            "attributes it to a resident. The two scripted outputs illustrate how this "
+            "attributes it to a resident. The two demo outputs illustrate how this "
             "additional evidence could affect a prediction."
         ),
     ),
@@ -86,6 +98,7 @@ STAGES = {
     "Classify": ("Map the target to two class scores", "Map the fused representation to two class scores"),
 }
 STEP_DURATION = 2.0
+LAYER_NORM_EPSILON = 1e-5
 
 
 def clean(text: str) -> str:
@@ -149,8 +162,40 @@ def load_example() -> None:
     st.session_state.pop("analyzed_input", None)
 
 
-def show_result(biased: int) -> None:
-    st.markdown(f"**{'Biased' if biased >= 50 else 'Non-biased'}**")
+def calculate_fusion(demo: DemoCase) -> FusionTrace:
+    # Demo projection uses identity weights. Each gate uses the matching target and context features.
+    projected = tuple(tanh(value) for value in demo.context_vector)
+    gate = tuple(
+        1 / (1 + exp(-(target + ctx))) for target, ctx in zip(demo.target_vector, projected)
+    )
+    residual = tuple(
+        target + weight * ctx for target, weight, ctx in zip(demo.target_vector, gate, projected)
+    )
+    center = mean(residual)
+    variance = pvariance(residual)
+    scale = sqrt(variance + LAYER_NORM_EPSILON)
+    fused = tuple((value - center) / scale for value in residual)
+    return FusionTrace(projected, gate, residual, center, variance, fused)
+
+
+def format_vector(vector: tuple[float, ...]) -> str:
+    return "[" + ", ".join(f"{value:.3f}" for value in vector) + "]"
+
+
+def show_result(biased_logit: float) -> None:
+    # This demo head uses the first feature as the biased logit and a zero non-biased logit.
+    exponent = exp(biased_logit)
+    biased_probability = exponent / (exp(0) + exponent)
+    biased = round(biased_probability * 100)
+    st.markdown(f"**{'Biased' if biased_probability >= 0.5 else 'Non-biased'}**")
+    st.code(
+        f"Logits [Non-biased, Biased] = [0, {biased_logit:.3f}]\n"
+        f"P(Biased) = exp({biased_logit:.3f}) / (exp(0) + exp({biased_logit:.3f}))\n"
+        f"          ≈ {exponent:.3f} / (1 + {exponent:.3f})\n"
+        f"          ≈ {biased_probability:.4f} ({biased_probability:.2%})\n"
+        f"P(Non-biased) = 1 − P(Biased) ≈ {1 - biased_probability:.4f} ({1 - biased_probability:.2%})",
+        language=None,
+    )
     st.progress(biased, text=f"Biased · {biased}%")
     st.progress(100 - biased, text=f"Non-biased · {100 - biased}%")
 
@@ -159,12 +204,24 @@ def sentence_items(sentences: list[str]) -> str:
     return "".join(f"<li>{escape(sentence)}</li>" for sentence in sentences)
 
 
-def stage_previews(target: str, context: ArticleContext, seeded: bool) -> dict[str, tuple[str, str]]:
+def mask_preview(text: str) -> str:
+    fragments = re.findall(r"\w+|[^\w\s]", text)[:6]
+    sequence = ["<s>", *fragments, "</s>", "<pad>", "<pad>"]
+    mask = [int(token != "<pad>") for token in sequence]
+    tokens = " ".join(f"<code>{escape(token)}</code>" for token in sequence)
+    return (
+        f"<p><strong>Short padded text example</strong></p><p>{tokens}</p>"
+        f"<p><code>Attention mask = {mask}</code></p>"
+        "<p><code>mask[i] = 0 for padding, 1 otherwise</code></p>"
+        "<p>The text fragments illustrate the mask rule used after RoBERTa subword tokenization.</p>"
+    )
+
+
+def stage_previews(
+    target: str, context: ArticleContext, demo: DemoCase | None, fusion: FusionTrace | None,
+) -> dict[str, tuple[str, str]]:
     target_preview = f'<p class="analysis-input">{escape(target)}</p>'
-    fragments = re.findall(r"\w+|[^\w\s]", target)
-    fragment_preview = " ".join(f"<code>{escape(fragment)}</code>" for fragment in fragments[:18])
-    if len(fragments) > 18:
-        fragment_preview += " …"
+    target_mask = mask_preview(target)
 
     article_preview = "<p>Enter an article to preview its sentences.</p>"
     if context.sentences:
@@ -178,53 +235,59 @@ def stage_previews(target: str, context: ArticleContext, seeded: bool) -> dict[s
             f"<p><strong>Target at sentence {context.target_index + 1} of {len(context.sentences)}</strong> "
             f"· {escape(context.match_detail)}</p>"
         )
+        if context.neighbor_count:
+            context_preview += mask_preview(" ".join(context.before + context.after))
         for label, sentences in (("Before the target", context.before), ("After the target", context.after)):
             items = f"<ul>{sentence_items(sentences)}</ul>" if sentences else "<p>No sentences on this side.</p>"
             context_preview += f"<p><strong>{label}</strong></p>{items}"
         context_preview += "<p>Input limits: 128 target tokens and 384 context tokens.</p>"
 
-    enhanced_encoding = (
-        "<p>The shared encoder runs separately for the target and context.</p>"
-        "<p><code>Target IDs + mask → 768 target features</code></p>"
-        "<p><code>Context IDs + mask → 768 context features</code></p>"
-    )
+    baseline_encoding = "<p>The encoder converts the target IDs and mask into 768 features.</p>"
+    enhanced_encoding = "<p>The shared encoder produces 768 features each for the target and context.</p>"
+    baseline_forward = "<p>The target representation goes straight to the classification head.</p>"
     fusion_preview = (
         "<p>The sigmoid gate scales each projected context feature before it is added to the target.</p>"
-        "<p><strong>Illustrative calculation for one feature</strong></p>"
-        "<p><code>0.40 target + 0.60 gate × 0.50 context = 0.70</code></p>"
         "<p>Layer normalization follows the addition.</p>"
     )
     if not context.neighbor_count:
         enhanced_encoding = "<p>The context branch has no neighboring sentences to encode.</p>"
         fusion_preview = "<p>Context fusion needs neighboring sentences.</p>"
 
-    decision_preview = "<p>Seeded class scores will appear when this step finishes.</p>" if seeded else (
-        "<p>Choose a seeded example to show predefined scores for both models.</p>"
-    )
+    baseline_decision = "<p>The classifier computes Biased and Non-biased logits from the target.</p>"
+    enhanced_decision = "<p>The classifier computes Biased and Non-biased logits from the fused features.</p>"
+    if demo is not None and fusion is not None:
+        target_vector = format_vector(demo.target_vector)
+        baseline_encoding += f"<p><code>Demo target vector = {target_vector}</code></p>"
+        enhanced_encoding += (
+            f"<p><code>Demo target vector = {target_vector}</code></p>"
+            f"<p><code>Demo context vector = {format_vector(demo.context_vector)}</code></p>"
+        )
+        baseline_forward += f"<p><code>Classifier input = {target_vector}</code></p>"
+        fusion_preview = (
+            "<p><strong>Worked 3-feature example</strong></p>"
+            f"<p><code>Projected = tanh(context) ≈ {format_vector(fusion.projected)}</code></p>"
+            f"<p><code>Gate = σ(target + projected) ≈ {format_vector(fusion.gate)}</code></p>"
+            f"<p><code>First gate = σ({demo.target_vector[0]:.3f} + ({fusion.projected[0]:.3f}))"
+            f" ≈ {fusion.gate[0]:.3f}</code></p>"
+            f"<p><code>Residual = target + gate ⊙ projected ≈ {format_vector(fusion.residual)}</code></p>"
+            f"<p><code>First residual = {demo.target_vector[0]:.3f} + {fusion.gate[0]:.3f}"
+            f" × ({fusion.projected[0]:.3f}) ≈ {fusion.residual[0]:.3f}</code></p>"
+            f"<p><code>Mean ≈ {fusion.mean:.3f}; variance ≈ {fusion.variance:.4f}</code></p>"
+            f"<p><code>LayerNorm(residual) = (residual − mean) / √(variance + {LAYER_NORM_EPSILON:.5f})</code></p>"
+            f"<p><code>Fused ≈ {format_vector(fusion.fused)}</code></p>"
+        )
+        baseline_decision += f"<p><code>Demo logits [Non-biased, Biased] = [0, {demo.target_vector[0]:.3f}]</code></p>"
+        enhanced_decision += f"<p><code>Demo logits [Non-biased, Biased] = [0, {fusion.fused[0]:.3f}]</code></p>"
+        decision_preview = "<p>Softmax converts these logits into the scores shown after this step.</p>"
+    else:
+        decision_preview = "<p>Choose a seeded example to see the numerical score calculation.</p>"
+
     return {
         "Read inputs": (target_preview, article_preview),
-        "Prepare inputs": (
-            "<p><strong>Text fragments</strong></p>"
-            f"<p>{fragment_preview}</p>"
-            "<p>RoBERTa would convert the target to subword IDs and an attention mask. Limit: 128 tokens.</p>",
-            context_preview,
-        ),
-        "Encode": (
-            "<p>The encoder builds a representation of the target sentence.</p>"
-            "<p><code>Target IDs + mask → 768 target features</code></p>",
-            enhanced_encoding,
-        ),
-        "Fuse context": (
-            "<p>The target representation goes straight to the classification head.</p>"
-            "<p><code>768 target features → classification head</code></p>",
-            fusion_preview,
-        ),
-        "Classify": (
-            "<p>The classifier compares the Biased and Non-biased scores from the target representation.</p>"
-            + decision_preview,
-            "<p>The classifier compares the Biased and Non-biased scores from the fused representation.</p>"
-            + decision_preview,
-        ),
+        "Prepare inputs": (target_mask + "<p>Target input limit: 128 tokens.</p>", context_preview),
+        "Encode": (baseline_encoding, enhanced_encoding),
+        "Fuse context": (baseline_forward, fusion_preview),
+        "Classify": (baseline_decision + decision_preview, enhanced_decision + decision_preview),
     }
 
 
@@ -275,19 +338,20 @@ def timeline_markup(
     return f'<div class="analysis-timeline" aria-label="Model walkthrough progress">{"".join(paths)}</div>'
 
 
-def show_results(demo: DemoCase | None) -> None:
-    st.markdown("#### Seeded results")
-    if demo is None:
-        st.info("Choose a seeded example to see the predefined Biased and Non-biased scores for both models.")
+def show_results(demo: DemoCase | None, fusion: FusionTrace | None) -> None:
+    st.markdown("#### Numerical demo results")
+    if demo is None or fusion is None:
+        st.info("Choose a seeded example to see the calculated Biased and Non-biased scores for both models.")
         return
 
+    st.caption("The demo classifier uses the first input feature as the Biased logit and 0 as the Non-biased logit.")
     baseline, enhanced = st.columns(2, gap="medium")
     with baseline.container(border=True):
         st.markdown("**Baseline DA-RoBERTa**")
-        show_result(demo.baseline_biased)
+        show_result(demo.target_vector[0])
     with enhanced.container(border=True):
         st.markdown("**Enhanced DA-RoBERTa + GHCF**")
-        show_result(demo.enhanced_biased)
+        show_result(fusion.fused[0])
     st.caption(demo.reading)
 
 
@@ -312,9 +376,10 @@ def main() -> None:
           .analysis-preview {grid-column:2 / -1; padding:.55rem .75rem; border-radius:7px;
             border:1px solid rgba(126, 139, 154, .38); background:rgba(126, 139, 154, .10);
             font-size:.9rem; font-weight:400; overflow-wrap:anywhere;}
-          .analysis-step .analysis-preview {max-height:11rem; overflow:auto;}
+          .analysis-step .analysis-preview {max-height:14rem; overflow:auto;}
           .analysis-preview p {margin:0 0 .35rem;}
           .analysis-preview p:last-child {margin-bottom:0;}
+          .analysis-preview code {white-space:normal;}
           .analysis-preview ol, .analysis-preview ul {margin:.15rem 0 .4rem; padding-left:1.15rem;}
           .analysis-preview li {margin:0 0 .25rem;}
           .analysis-preview .analysis-input {font-weight:600;}
@@ -342,7 +407,7 @@ def main() -> None:
     st.header("Live analysis")
     st.info(
         "Simulation. Article splitting, target matching, and context selection run on your input. "
-        "The model steps are simulated, and seeded examples use predefined class scores."
+        "Seeded examples compute scores from fixed 3-feature vectors and demonstration weights."
     )
     if not analyze and st.session_state.get("analyzed_input") != (target, article):
         st.caption("Select Analyze to run the walkthrough.")
@@ -354,7 +419,8 @@ def main() -> None:
     stages = list(STAGES)
     context = prepare_article(target, article)
     demo = find_demo(target, article)
-    previews = stage_previews(target, context, demo is not None)
+    fusion = calculate_fusion(demo) if demo is not None else None
+    previews = stage_previews(target, context, demo, fusion)
 
     def update_timeline(completed: int) -> None:
         timeline.markdown(timeline_markup(completed, context, previews), unsafe_allow_html=True)
@@ -367,15 +433,15 @@ def main() -> None:
     if analyze:
         st.session_state.pop("analyzed_input", None)
         results.empty()
-        for completed in range(len(stages)):
+        for completed, stage in enumerate(stages):
             update_timeline(completed)
-            sleep(STEP_DURATION)
+            sleep(2 * STEP_DURATION if stage == "Fuse context" and fusion is not None else STEP_DURATION)
         st.session_state.analyzed_input = (target, article)
         st.session_state.review_stage = stages[0]
 
     update_timeline(len(stages))
     with results.container():
-        show_results(demo)
+        show_results(demo, fusion)
 
         with st.expander("Review a stage"):
             selected = st.radio("Walkthrough stage", stages, horizontal=True, key="review_stage")
