@@ -18,6 +18,19 @@ class DemoCase:
     reading: str
 
 
+@dataclass(frozen=True)
+class ArticleContext:
+    sentences: list[str]
+    target_index: int | None
+    match_detail: str
+    before: list[str]
+    after: list[str]
+
+    @property
+    def neighbor_count(self) -> int:
+        return len(self.before) + len(self.after)
+
+
 EXAMPLES = {
     "Biased example": DemoCase(
         target="The mayor’s reckless decision devastated the community, critics said.",
@@ -64,6 +77,7 @@ EXAMPLES = {
     ),
 }
 
+DEFAULT_EXAMPLE = "Attribution in context"
 STAGES = {
     "Read inputs": ("Read the target sentence", "Split the article into sentences"),
     "Prepare inputs": ("Prepare target tokens and mask", "Locate the target and select nearby sentences"),
@@ -71,7 +85,7 @@ STAGES = {
     "Fuse context": ("Send the target representation to the classifier", "Combine target and context with GHCF"),
     "Classify": ("Map the target to two class scores", "Map the fused representation to two class scores"),
 }
-STEP_DURATION = 0.85
+STEP_DURATION = 2.0
 
 
 def clean(text: str) -> str:
@@ -107,6 +121,16 @@ def locate_target(target: str, sentences: list[str]) -> tuple[int | None, str]:
     return None, ""
 
 
+def prepare_article(target: str, article: str) -> ArticleContext:
+    sentences = split_sentences(article)
+    target_index, match_detail = locate_target(target, sentences)
+    if target_index is None:
+        return ArticleContext(sentences, target_index, match_detail, [], [])
+    before = sentences[max(0, target_index - 4):target_index]
+    after = sentences[target_index + 1:target_index + 5]
+    return ArticleContext(sentences, target_index, match_detail, before, after)
+
+
 def find_demo(target: str, article: str) -> DemoCase | None:
     for case in EXAMPLES.values():
         if target == case.target and article == case.article:
@@ -125,17 +149,90 @@ def load_example() -> None:
     st.session_state.pop("analyzed_input", None)
 
 
-def show_text(text: str) -> None:
-    st.markdown(f'<p class="input-preview">{escape(text)}</p>', unsafe_allow_html=True)
-
-
 def show_result(biased: int) -> None:
     st.markdown(f"**{'Biased' if biased >= 50 else 'Non-biased'}**")
     st.progress(biased, text=f"Biased · {biased}%")
     st.progress(100 - biased, text=f"Non-biased · {100 - biased}%")
 
 
-def timeline_markup(completed: int, count: int | None, context_count: int | None) -> str:
+def sentence_items(sentences: list[str]) -> str:
+    return "".join(f"<li>{escape(sentence)}</li>" for sentence in sentences)
+
+
+def stage_previews(target: str, context: ArticleContext, seeded: bool) -> dict[str, tuple[str, str]]:
+    target_preview = f'<p class="analysis-input">{escape(target)}</p>'
+    fragments = re.findall(r"\w+|[^\w\s]", target)
+    fragment_preview = " ".join(f"<code>{escape(fragment)}</code>" for fragment in fragments[:18])
+    if len(fragments) > 18:
+        fragment_preview += " …"
+
+    article_preview = "<p>Enter an article to preview its sentences.</p>"
+    if context.sentences:
+        article_preview = f"<p><strong>Article sentences</strong></p><ol>{sentence_items(context.sentences[:5])}</ol>"
+        if len(context.sentences) > 5:
+            article_preview += f"<p>Showing the first 5 of {len(context.sentences)} sentences.</p>"
+
+    context_preview = "<p>The target could not be matched in the article.</p>"
+    if context.target_index is not None:
+        context_preview = (
+            f"<p><strong>Target at sentence {context.target_index + 1} of {len(context.sentences)}</strong> "
+            f"· {escape(context.match_detail)}</p>"
+        )
+        for label, sentences in (("Before the target", context.before), ("After the target", context.after)):
+            items = f"<ul>{sentence_items(sentences)}</ul>" if sentences else "<p>No sentences on this side.</p>"
+            context_preview += f"<p><strong>{label}</strong></p>{items}"
+        context_preview += "<p>Input limits: 128 target tokens and 384 context tokens.</p>"
+
+    enhanced_encoding = (
+        "<p>The shared encoder runs separately for the target and context.</p>"
+        "<p><code>Target IDs + mask → 768 target features</code></p>"
+        "<p><code>Context IDs + mask → 768 context features</code></p>"
+    )
+    fusion_preview = (
+        "<p>The sigmoid gate scales each projected context feature before it is added to the target.</p>"
+        "<p><strong>Illustrative calculation for one feature</strong></p>"
+        "<p><code>0.40 target + 0.60 gate × 0.50 context = 0.70</code></p>"
+        "<p>Layer normalization follows the addition.</p>"
+    )
+    if not context.neighbor_count:
+        enhanced_encoding = "<p>The context branch has no neighboring sentences to encode.</p>"
+        fusion_preview = "<p>Context fusion needs neighboring sentences.</p>"
+
+    decision_preview = "<p>Seeded class scores will appear when this step finishes.</p>" if seeded else (
+        "<p>Choose a seeded example to show predefined scores for both models.</p>"
+    )
+    return {
+        "Read inputs": (target_preview, article_preview),
+        "Prepare inputs": (
+            "<p><strong>Text fragments</strong></p>"
+            f"<p>{fragment_preview}</p>"
+            "<p>RoBERTa would convert the target to subword IDs and an attention mask. Limit: 128 tokens.</p>",
+            context_preview,
+        ),
+        "Encode": (
+            "<p>The encoder builds a representation of the target sentence.</p>"
+            "<p><code>Target IDs + mask → 768 target features</code></p>",
+            enhanced_encoding,
+        ),
+        "Fuse context": (
+            "<p>The target representation goes straight to the classification head.</p>"
+            "<p><code>768 target features → classification head</code></p>",
+            fusion_preview,
+        ),
+        "Classify": (
+            "<p>The classifier compares the Biased and Non-biased scores from the target representation.</p>"
+            + decision_preview,
+            "<p>The classifier compares the Biased and Non-biased scores from the fused representation.</p>"
+            + decision_preview,
+        ),
+    }
+
+
+def timeline_markup(
+    completed: int, context: ArticleContext, previews: dict[str, tuple[str, str]],
+) -> str:
+    count = len(context.sentences)
+    context_count = context.neighbor_count
     paths = []
     for column, title in enumerate(("Baseline DA-RoBERTa", "Enhanced DA-RoBERTa + GHCF")):
         rows = []
@@ -146,118 +243,52 @@ def timeline_markup(completed: int, count: int | None, context_count: int | None
                 status, icon, state = (
                     ("skipped", "–", "Skipped") if skipped else ("complete", "✓", "Complete")
                 )
-                if column == 1 and stage == "Read inputs" and count is not None:
+                if column == 1 and stage == "Read inputs":
                     label = (
                         f"Split the article into {count} {'sentence' if count == 1 else 'sentences'}"
                         if count else "Read inputs · no article text"
                     )
-                if column == 1 and stage == "Prepare inputs" and context_count is not None:
+                if column == 1 and stage == "Prepare inputs":
                     label = (
                         f"Selected nearby sentences · {context_count}"
                         if context_count else "No nearby context available"
                     )
                 if skipped:
                     label = "Context fusion unavailable"
-            elif index == completed and not skipped:
+            elif index == completed and skipped:
+                status, icon, state = "skipped", "–", "Skipped"
+                label = "Context fusion unavailable"
+            elif index == completed:
                 status, icon, state = "active", "◉", "In progress"
             else:
                 status, icon, state = "pending", "○", "Waiting"
-            current = ' aria-current="step"' if status == "active" else ""
+            current, preview = "", ""
+            if index == completed:
+                current = ' aria-current="step"'
+                preview = f'<div class="analysis-preview">{previews[stage][column]}</div>'
             rows.append(
                 f'<li class="analysis-step {status}"{current}>'
                 f'<span aria-hidden="true">{icon}</span> '
-                f'{escape(label)} <small>{state}</small></li>'
+                f'{escape(label)} <small>{state}</small>{preview}</li>'
             )
         paths.append(f'<section class="analysis-path"><h3>{title}</h3><ol>{"".join(rows)}</ol></section>')
     return f'<div class="analysis-timeline" aria-label="Model walkthrough progress">{"".join(paths)}</div>'
 
 
-def show_stage(
-    stage: str,
-    target: str,
-    sentences: list[str],
-    target_index: int | None,
-    match_detail: str,
-    before: list[tuple[int, str]],
-    after: list[tuple[int, str]],
-    demo: DemoCase | None,
-) -> None:
-    st.markdown(f"#### {stage}")
+def show_results(demo: DemoCase | None) -> None:
+    st.markdown("#### Seeded results")
+    if demo is None:
+        st.info("Choose a seeded example to see the predefined Biased and Non-biased scores for both models.")
+        return
+
     baseline, enhanced = st.columns(2, gap="medium")
     with baseline.container(border=True):
         st.markdown("**Baseline DA-RoBERTa**")
-        if stage == "Read inputs":
-            st.caption("Target sentence only")
-            show_text(target)
-        elif stage == "Prepare inputs":
-            st.write("The tokenizer converts the target to RoBERTa subword IDs and an attention mask.")
-            st.caption("Target budget · 128 tokens")
-        elif stage == "Encode":
-            st.write("DA-RoBERTa creates one 768-dimensional target representation.")
-            st.code("target IDs + mask → encoder → h_target", language=None)
-        elif stage == "Fuse context":
-            st.write("The classifier receives the target representation directly.")
-            st.code("h_target → classification head", language=None)
-        else:
-            st.caption("The classification head maps the target representation to two class scores.")
-            if demo is not None:
-                show_result(demo.baseline_biased)
-            else:
-                st.write("Choose a seeded example to see a predefined result.")
-
+        show_result(demo.baseline_biased)
     with enhanced.container(border=True):
         st.markdown("**Enhanced DA-RoBERTa + GHCF**")
-        if stage == "Read inputs":
-            st.caption(f"Same target sentence · article split into {len(sentences)} sentence(s)")
-            show_text(target)
-            if sentences:
-                with st.expander("Inspect article sentences"):
-                    for index, sentence in enumerate(sentences, start=1):
-                        show_text(f"{index}. {sentence}")
-        elif stage == "Prepare inputs":
-            if target_index is None:
-                st.write(
-                    "Paste an article containing the target sentence to preview its context. "
-                    "The current input has no matched article sentence."
-                )
-            else:
-                st.write(f"Target at sentence {target_index + 1} of {len(sentences)} · {match_detail}")
-                st.caption(
-                    "Up to four sentences before and four after. The target stays in its own input."
-                )
-                for group, nearby in (("Before the target", before), ("After the target", after)):
-                    st.markdown(f"**{group} · {len(nearby)}**")
-                    for index, sentence in nearby:
-                        show_text(f"{index + 1}. {sentence}")
-            st.caption("RoBERTa tokenizes the two inputs separately · 128 target tokens · 384 context tokens")
-        elif stage == "Encode":
-            st.write(
-                "The same encoder processes the target and selected context in separate passes. "
-                "Each produces a 768-dimensional representation."
-            )
-            st.code(
-                "target IDs + mask  → shared encoder → h_target\n"
-                "context IDs + mask → shared encoder → h_context",
-                language=None,
-            )
-        elif stage == "Fuse context":
-            st.write(
-                "GHCF projects the context vector. A learned sigmoid gate uses both representations "
-                "to scale the projected context feature by feature. The model adds this contribution "
-                "to the target and normalizes the result."
-            )
-            st.code(
-                "projected = tanh(W_context · h_context + b_context)\n"
-                "gate      = sigmoid(W_gate · [h_target; projected] + b_gate)\n"
-                "fused     = LayerNorm(h_target + gate ⊙ projected)",
-                language=None,
-            )
-        else:
-            st.caption("The classification head maps the fused representation to two class scores for the target.")
-            if demo is not None:
-                show_result(demo.enhanced_biased)
-            else:
-                st.write("Choose a seeded example to see a predefined result.")
+        show_result(demo.enhanced_biased)
+    st.caption(demo.reading)
 
 
 def main() -> None:
@@ -266,12 +297,10 @@ def main() -> None:
         """
         <style>
           .block-container {max-width: 1120px; padding-top: 2rem; padding-bottom: 2rem;}
-          .input-preview {background: rgba(61, 113, 155, .10); border-left: 3px solid #5485ac;
-            padding: .55rem .8rem; border-radius: 0 6px 6px 0; overflow-wrap: anywhere;}
           .analysis-timeline {display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:1rem;}
           .analysis-path {padding:.85rem; border:1px solid rgba(126, 139, 154, .38); border-radius:12px;}
           .analysis-path h3 {font-size:1rem; margin:0 0 .65rem; padding:0;}
-          .analysis-path ol {margin:0; padding:0; list-style:none;}
+          .analysis-path > ol {margin:0; padding:0; list-style:none;}
           .analysis-step {display:grid; grid-template-columns:1rem 1fr auto; gap:.55rem; align-items:start;
             padding:.48rem .5rem; margin:0 0 .3rem; border-left:3px solid transparent; border-radius:5px;}
           .analysis-step small {font-size:.76rem; white-space:nowrap;}
@@ -280,6 +309,15 @@ def main() -> None:
           .analysis-step.complete {border-color:#29a56c; background:rgba(41, 165, 108, .17);}
           .analysis-step.complete span {color:#158252; font-weight:800;}
           .analysis-step.skipped {border-color:#ae8a48; background:rgba(174, 138, 72, .13);}
+          .analysis-preview {grid-column:2 / -1; padding:.55rem .75rem; border-radius:7px;
+            border:1px solid rgba(126, 139, 154, .38); background:rgba(126, 139, 154, .10);
+            font-size:.9rem; font-weight:400; overflow-wrap:anywhere;}
+          .analysis-step .analysis-preview {max-height:11rem; overflow:auto;}
+          .analysis-preview p {margin:0 0 .35rem;}
+          .analysis-preview p:last-child {margin-bottom:0;}
+          .analysis-preview ol, .analysis-preview ul {margin:.15rem 0 .4rem; padding-left:1.15rem;}
+          .analysis-preview li {margin:0 0 .25rem;}
+          .analysis-preview .analysis-input {font-weight:600;}
           @media (max-width:700px) {.analysis-timeline {grid-template-columns:1fr;}}
         </style>
         """,
@@ -287,6 +325,9 @@ def main() -> None:
     )
     st.title("DA-RoBERTa Media Bias Analysis")
     st.caption("Compare how sentence-only DA-RoBERTa and DA-RoBERTa with GHCF process the same target.")
+    if "example_choice" not in st.session_state:
+        st.session_state.example_choice = DEFAULT_EXAMPLE
+        load_example()
     st.selectbox("Load a seeded example", ["Custom text", *EXAMPLES], key="example_choice", on_change=load_example)
 
     with st.container(border=True):
@@ -304,15 +345,19 @@ def main() -> None:
         "The model steps are simulated, and seeded examples use predefined class scores."
     )
     if not analyze and st.session_state.get("analyzed_input") != (target, article):
-        st.caption("Select a seeded example or enter a target sentence, then select Analyze.")
+        st.caption("Select Analyze to run the walkthrough.")
         return
 
     timeline = st.empty()
     progress = st.empty()
+    results = st.empty()
     stages = list(STAGES)
+    context = prepare_article(target, article)
+    demo = find_demo(target, article)
+    previews = stage_previews(target, context, demo is not None)
 
-    def update_timeline(completed: int, count: int | None = None, neighbors: int | None = None) -> None:
-        timeline.markdown(timeline_markup(completed, count, neighbors), unsafe_allow_html=True)
+    def update_timeline(completed: int) -> None:
+        timeline.markdown(timeline_markup(completed, context, previews), unsafe_allow_html=True)
         message = (
             f"Stage {completed + 1} of {len(stages)} · {stages[completed]}"
             if completed < len(stages) else "Walkthrough complete"
@@ -321,41 +366,34 @@ def main() -> None:
 
     if analyze:
         st.session_state.pop("analyzed_input", None)
-        update_timeline(0)
-
-    sentences = split_sentences(article)
-    if analyze:
-        sleep(STEP_DURATION)
-        update_timeline(1, len(sentences))
-
-    target_index, match_detail = locate_target(target, sentences)
-    before, after = [], []
-    if target_index is not None:
-        before = [(index, sentences[index]) for index in range(max(0, target_index - 4), target_index)]
-        after = [(index, sentences[index]) for index in range(target_index + 1, min(len(sentences), target_index + 5))]
-
-    demo = find_demo(target, article)
-    context_count = len(before) + len(after)
-    if analyze:
-        for completed in range(2, len(stages)):
+        results.empty()
+        for completed in range(len(stages)):
+            update_timeline(completed)
             sleep(STEP_DURATION)
-            update_timeline(completed, len(sentences), context_count)
-        sleep(STEP_DURATION)
         st.session_state.analyzed_input = (target, article)
-        st.session_state.walkthrough_stage = "All stages"
+        st.session_state.review_stage = stages[0]
 
-    update_timeline(len(stages), len(sentences), context_count)
-    show_stage("Classify", target, sentences, target_index, match_detail, before, after, demo)
-    if demo is not None:
-        st.caption(demo.reading)
+    update_timeline(len(stages))
+    with results.container():
+        show_results(demo)
 
-    with st.expander("Inspect inputs and model stages"):
-        detail_stages = stages[:-1]
-        selected = st.radio(
-            "Walkthrough stage", ["All stages", *detail_stages], horizontal=True, key="walkthrough_stage"
-        )
-        for stage in detail_stages if selected == "All stages" else [selected]:
-            show_stage(stage, target, sentences, target_index, match_detail, before, after, demo)
+        with st.expander("Review a stage"):
+            selected = st.radio("Walkthrough stage", stages, horizontal=True, key="review_stage")
+            baseline, enhanced = st.columns(2, gap="medium")
+            for column, title, preview in zip(
+                (baseline, enhanced), ("Baseline DA-RoBERTa", "Enhanced DA-RoBERTa + GHCF"), previews[selected],
+            ):
+                with column:
+                    st.markdown(f"**{title}**")
+                    st.markdown(f'<div class="analysis-preview">{preview}</div>', unsafe_allow_html=True)
+            if selected == "Fuse context" and context.neighbor_count:
+                with enhanced:
+                    st.code(
+                        "projected = tanh(W_context · h_context + b_context)\n"
+                        "gate      = sigmoid(W_gate · [h_target; projected] + b_gate)\n"
+                        "fused     = LayerNorm(h_target + gate ⊙ projected)",
+                        language=None,
+                    )
 
 
 if __name__ == "__main__":
