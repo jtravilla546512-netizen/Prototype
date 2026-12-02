@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from html import escape
+from time import sleep
 
 import streamlit as st
 
@@ -63,7 +64,14 @@ EXAMPLES = {
     ),
 }
 
-STAGES = ["Read inputs", "Prepare inputs", "Encode", "Fuse context", "Classify"]
+STAGES = {
+    "Read inputs": ("Read the target sentence", "Split the article into sentences"),
+    "Prepare inputs": ("Prepare target tokens and mask", "Locate the target and select nearby sentences"),
+    "Encode": ("Encode the target sentence", "Encode the target and context separately"),
+    "Fuse context": ("Send the target representation to the classifier", "Combine target and context with GHCF"),
+    "Classify": ("Map the target to two class scores", "Map the fused representation to two class scores"),
+}
+STEP_DURATION = 0.85
 
 
 def clean(text: str) -> str:
@@ -125,6 +133,43 @@ def show_result(biased: int) -> None:
     st.markdown(f"**{'Biased' if biased >= 50 else 'Non-biased'}**")
     st.progress(biased, text=f"Biased · {biased}%")
     st.progress(100 - biased, text=f"Non-biased · {100 - biased}%")
+
+
+def timeline_markup(completed: int, count: int | None, context_count: int | None) -> str:
+    paths = []
+    for column, title in enumerate(("Baseline DA-RoBERTa", "Enhanced DA-RoBERTa + GHCF")):
+        rows = []
+        for index, (stage, labels) in enumerate(STAGES.items()):
+            label = labels[column]
+            skipped = column == 1 and stage == "Fuse context" and context_count == 0
+            if index < completed:
+                status, icon, state = (
+                    ("skipped", "–", "Skipped") if skipped else ("complete", "✓", "Complete")
+                )
+                if column == 1 and stage == "Read inputs" and count is not None:
+                    label = (
+                        f"Split the article into {count} {'sentence' if count == 1 else 'sentences'}"
+                        if count else "Read inputs · no article text"
+                    )
+                if column == 1 and stage == "Prepare inputs" and context_count is not None:
+                    label = (
+                        f"Selected nearby sentences · {context_count}"
+                        if context_count else "No nearby context available"
+                    )
+                if skipped:
+                    label = "Context fusion unavailable"
+            elif index == completed and not skipped:
+                status, icon, state = "active", "◉", "In progress"
+            else:
+                status, icon, state = "pending", "○", "Waiting"
+            current = ' aria-current="step"' if status == "active" else ""
+            rows.append(
+                f'<li class="analysis-step {status}"{current}>'
+                f'<span aria-hidden="true">{icon}</span> '
+                f'{escape(label)} <small>{state}</small></li>'
+            )
+        paths.append(f'<section class="analysis-path"><h3>{title}</h3><ol>{"".join(rows)}</ol></section>')
+    return f'<div class="analysis-timeline" aria-label="Model walkthrough progress">{"".join(paths)}</div>'
 
 
 def show_stage(
@@ -223,6 +268,19 @@ def main() -> None:
           .block-container {max-width: 1120px; padding-top: 2rem; padding-bottom: 2rem;}
           .input-preview {background: rgba(61, 113, 155, .10); border-left: 3px solid #5485ac;
             padding: .55rem .8rem; border-radius: 0 6px 6px 0; overflow-wrap: anywhere;}
+          .analysis-timeline {display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:1rem;}
+          .analysis-path {padding:.85rem; border:1px solid rgba(126, 139, 154, .38); border-radius:12px;}
+          .analysis-path h3 {font-size:1rem; margin:0 0 .65rem; padding:0;}
+          .analysis-path ol {margin:0; padding:0; list-style:none;}
+          .analysis-step {display:grid; grid-template-columns:1rem 1fr auto; gap:.55rem; align-items:start;
+            padding:.48rem .5rem; margin:0 0 .3rem; border-left:3px solid transparent; border-radius:5px;}
+          .analysis-step small {font-size:.76rem; white-space:nowrap;}
+          .analysis-step.pending {opacity:.58;}
+          .analysis-step.active {border-color:#4789e8; background:rgba(71, 137, 232, .15); font-weight:700;}
+          .analysis-step.complete {border-color:#29a56c; background:rgba(41, 165, 108, .17);}
+          .analysis-step.complete span {color:#158252; font-weight:800;}
+          .analysis-step.skipped {border-color:#ae8a48; background:rgba(174, 138, 72, .13);}
+          @media (max-width:700px) {.analysis-timeline {grid-template-columns:1fr;}}
         </style>
         """,
         unsafe_allow_html=True,
@@ -238,20 +296,38 @@ def main() -> None:
         with right:
             article = clean(st.text_area("Full news article", height=145, key="article_text"))
             st.caption("Article text supplies the enhanced model’s nearby context.")
-        if st.button("Analyze", type="primary", use_container_width=True, disabled=not target):
-            st.session_state.analyzed_input = (target, article)
-            st.session_state.walkthrough_stage = "All stages"
+        analyze = st.button("Analyze", type="primary", use_container_width=True, disabled=not target)
 
     st.header("Live analysis")
     st.info(
-        "Prototype walkthrough. Article splitting, target matching, and context selection run on "
-        "your input. Model stages are diagrams. Class scores are predefined for seeded examples."
+        "Simulation. Article splitting, target matching, and context selection run on your input. "
+        "The model steps are simulated, and seeded examples use predefined class scores."
     )
-    if st.session_state.get("analyzed_input") != (target, article):
+    if not analyze and st.session_state.get("analyzed_input") != (target, article):
         st.caption("Select a seeded example or enter a target sentence, then select Analyze.")
         return
 
+    timeline = st.empty()
+    progress = st.empty()
+    stages = list(STAGES)
+
+    def update_timeline(completed: int, count: int | None = None, neighbors: int | None = None) -> None:
+        timeline.markdown(timeline_markup(completed, count, neighbors), unsafe_allow_html=True)
+        message = (
+            f"Stage {completed + 1} of {len(stages)} · {stages[completed]}"
+            if completed < len(stages) else "Walkthrough complete"
+        )
+        progress.progress(completed / len(stages), text=message)
+
+    if analyze:
+        st.session_state.pop("analyzed_input", None)
+        update_timeline(0)
+
     sentences = split_sentences(article)
+    if analyze:
+        sleep(STEP_DURATION)
+        update_timeline(1, len(sentences))
+
     target_index, match_detail = locate_target(target, sentences)
     before, after = [], []
     if target_index is not None:
@@ -259,11 +335,27 @@ def main() -> None:
         after = [(index, sentences[index]) for index in range(target_index + 1, min(len(sentences), target_index + 5))]
 
     demo = find_demo(target, article)
-    selected = st.radio("Walkthrough stage", ["All stages", *STAGES], horizontal=True, key="walkthrough_stage")
-    for stage in STAGES if selected == "All stages" else [selected]:
-        show_stage(stage, target, sentences, target_index, match_detail, before, after, demo)
-    if demo is not None and selected in ("All stages", "Classify"):
+    context_count = len(before) + len(after)
+    if analyze:
+        for completed in range(2, len(stages)):
+            sleep(STEP_DURATION)
+            update_timeline(completed, len(sentences), context_count)
+        sleep(STEP_DURATION)
+        st.session_state.analyzed_input = (target, article)
+        st.session_state.walkthrough_stage = "All stages"
+
+    update_timeline(len(stages), len(sentences), context_count)
+    show_stage("Classify", target, sentences, target_index, match_detail, before, after, demo)
+    if demo is not None:
         st.caption(demo.reading)
+
+    with st.expander("Inspect inputs and model stages"):
+        detail_stages = stages[:-1]
+        selected = st.radio(
+            "Walkthrough stage", ["All stages", *detail_stages], horizontal=True, key="walkthrough_stage"
+        )
+        for stage in detail_stages if selected == "All stages" else [selected]:
+            show_stage(stage, target, sentences, target_index, match_detail, before, after, demo)
 
 
 if __name__ == "__main__":
