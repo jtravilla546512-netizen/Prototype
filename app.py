@@ -1,208 +1,270 @@
 from __future__ import annotations
 
 import re
-import time
+from dataclasses import dataclass
 from difflib import SequenceMatcher
+from html import escape
 
 import streamlit as st
 
 
-st.set_page_config(page_title="DA-RoBERTa | Media Bias Analysis", page_icon="📰", layout="wide")
-
-st.markdown(
-    """
-    <style>
-      .block-container {max-width: 1120px; padding-top: 2rem; padding-bottom: 2rem;}
-      .topline {color:#54708a; font-size:.86rem; letter-spacing:.08em; text-transform:uppercase; font-weight:700;}
-      .hero-title {font-size:2.1rem; font-weight:750; color:#122b45; margin:.15rem 0 .25rem;}
-      .subtitle {font-size:1rem; color:#5c6f82; margin:0 0 1.2rem;}
-      .panel-title {font-weight:700; color:#183b56; font-size:1.15rem; margin-bottom:.3rem;}
-      .analysis-box {background:#f7fafc; border:1px solid #dce6ee; border-radius:14px;
-        padding:1rem 1.15rem; min-height:170px;}
-      .step-done {color:#256b53; padding:.28rem 0;}
-      .step-active {color:#1e5aa8; font-weight:700; padding:.28rem 0;}
-      .result-chip {display:inline-block; padding:.32rem .72rem; border-radius:999px;
-        background:#e8f4ee; color:#236344; font-weight:700; font-size:.9rem;}
-      .muted {color:#687b8d; font-size:.88rem;}
-      div[data-testid="stTextArea"] textarea {border-radius:10px;}
-      div.stButton > button {border-radius:10px; min-height:2.8rem; font-weight:700;}
-    </style>
-    <div class="topline">Research demonstration</div>
-    <div class="hero-title">DA-RoBERTa Media Bias Analysis</div>
-    <div class="subtitle">Analyze a target sentence with the surrounding article context.</div>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-def split_sentences(text: str) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", text or "").strip()
-    if not cleaned:
-        return []
-    return [part.strip() for part in re.split(r'(?<=[.!?])\s+(?=["“‘(]*[A-Z0-9])', cleaned) if part.strip()]
-
-
-def normalize(text: str) -> str:
-    return " ".join(re.sub(r"[^\w\s]", " ", (text or "").casefold()).split())
-
-
-def locate_target(target: str, sentences: list[str]) -> int | None:
-    wanted = normalize(target)
-    if not wanted:
-        return None
-    normalized = [normalize(sentence) for sentence in sentences]
-    for index, candidate in enumerate(normalized):
-        if candidate == wanted or wanted in candidate or candidate in wanted:
-            return index
-    if not normalized:
-        return None
-    similarities = [SequenceMatcher(None, wanted, candidate).ratio() for candidate in normalized]
-    best_index = max(range(len(similarities)), key=similarities.__getitem__)
-    return best_index if similarities[best_index] >= 0.82 else None
-
-
-def simulated_prediction(target: str, context: str) -> tuple[str, int, int]:
-    """Small illustrative scoring rule; this does not load or run DA-RoBERTa."""
-    cues = {
-        "reckless", "shocking", "disastrous", "corrupt", "heroic", "radical", "outrageous",
-        "devastated", "catastrophic", "failure", "brave", "extreme", "so-called", "biased",
-    }
-    tokens = set(re.findall(r"[a-z][a-z'-]+", f"{target} {context}".casefold()))
-    hits = len(tokens & cues)
-    target_hits = len(set(re.findall(r"[a-z][a-z'-]+", target.casefold())) & cues)
-    biased_score = min(91, 54 + 11 * target_hits + 4 * max(0, hits - target_hits))
-    if hits == 0:
-        biased_score = 23 + (len(target.split()) % 4) * 3
-    label = "Biased" if biased_score >= 50 else "Non-biased"
-    return label, biased_score, 100 - biased_score
+@dataclass(frozen=True)
+class DemoCase:
+    target: str
+    article: str
+    baseline_biased: int
+    enhanced_biased: int
+    reading: str
 
 
 EXAMPLES = {
-    "Biased example": {
-        "target": "The mayor’s reckless decision devastated the community, critics said.",
-        "article": (
+    "Biased example": DemoCase(
+        target="The mayor’s reckless decision devastated the community, critics said.",
+        article=(
             "Residents gathered outside city hall on Tuesday to discuss the new budget. "
             "The mayor’s reckless decision devastated the community, critics said. "
             "The mayor’s office said the changes were intended to reduce costs. "
             "City council members are expected to review the plan next month."
         ),
-    },
-    "Non-biased example": {
-        "target": "The city council approved the revised transportation budget on Tuesday.",
-        "article": (
+        baseline_biased=76,
+        enhanced_biased=76,
+        reading=(
+            "Both demo outputs are Biased. The target contains evaluative wording, "
+            "including ‘reckless’ and ‘devastated’."
+        ),
+    ),
+    "Non-biased example": DemoCase(
+        target="The city council approved the revised transportation budget on Tuesday.",
+        article=(
             "City council members met on Tuesday to review the proposed budget. "
             "The city council approved the revised transportation budget on Tuesday. "
             "The plan allocates funds for road maintenance and public transit. "
             "Officials said implementation will begin next month."
         ),
-    },
+        baseline_biased=29,
+        enhanced_biased=29,
+        reading="Both demo outputs are Non-biased. The target reports a vote in factual terms.",
+    ),
+    "Attribution in context": DemoCase(
+        target="The rollout was a disaster.",
+        article=(
+            "In a recorded interview, a resident described the first day of the new bus route. "
+            "The rollout was a disaster. "
+            "That was how the resident, who said she had missed two buses, described the change. "
+            "The transport office reported that the rest of the routes ran on schedule."
+        ),
+        baseline_biased=74,
+        enhanced_biased=36,
+        reading=(
+            "The target alone reads as an evaluative statement. The following sentence "
+            "attributes it to a resident. The two scripted outputs illustrate how this "
+            "additional evidence could affect a prediction."
+        ),
+    ),
 }
+
+STAGES = ["Read inputs", "Prepare inputs", "Encode", "Fuse context", "Classify"]
+
+
+def clean(text: str) -> str:
+    return " ".join(text.split())
+
+
+def split_sentences(text: str) -> list[str]:
+    boundary = r"""(?:(?<=[.!?])|(?<=[.!?][\"”’')]))\s+(?=[\"“‘(]*[A-Z0-9])"""
+    return [
+        sentence.strip()
+        for sentence in re.split(boundary, clean(text))
+        if sentence.strip()
+    ]
+
+
+def normalize(text: str) -> str:
+    return clean(re.sub(r"[^\w\s]", " ", text.casefold()))
+
+
+def locate_target(target: str, sentences: list[str]) -> tuple[int | None, str]:
+    wanted = normalize(target)
+    if not wanted or not sentences:
+        return None, ""
+
+    candidates = [normalize(sentence) for sentence in sentences]
+    if wanted in candidates:
+        return candidates.index(wanted), "Normalized exact match"
+
+    scores = [SequenceMatcher(None, wanted, candidate).ratio() for candidate in candidates]
+    best_index = max(range(len(scores)), key=scores.__getitem__)
+    if scores[best_index] >= 0.82:
+        return best_index, f"Approximate text match · {scores[best_index]:.2f} similarity"
+    return None, ""
+
+
+def find_demo(target: str, article: str) -> DemoCase | None:
+    for case in EXAMPLES.values():
+        if target == case.target and article == case.article:
+            return case
+    return None
 
 
 def load_example() -> None:
-    example_name = st.session_state.get("example_choice", "Custom text")
-    if example_name in EXAMPLES:
-        st.session_state["target_sentence"] = EXAMPLES[example_name]["target"]
-        st.session_state["article_text"] = EXAMPLES[example_name]["article"]
+    case = EXAMPLES.get(st.session_state.example_choice)
+    if case is not None:
+        st.session_state.target_sentence = case.target
+        st.session_state.article_text = case.article
+    else:
+        st.session_state.target_sentence = ""
+        st.session_state.article_text = ""
+    st.session_state.pop("analyzed_input", None)
 
 
-st.selectbox(
-    "Load a seeded example (optional)",
-    ["Custom text", *EXAMPLES.keys()],
-    key="example_choice",
-    on_change=load_example,
-)
+def show_text(text: str) -> None:
+    st.markdown(f'<p class="input-preview">{escape(text)}</p>', unsafe_allow_html=True)
 
-with st.container(border=True):
-    st.markdown('<div class="panel-title">News text</div>', unsafe_allow_html=True)
-    left, right = st.columns([0.9, 1.1], gap="large")
-    with left:
-        target_sentence = st.text_area(
-            "Target sentence",
-            height=145,
-            placeholder="Paste the specific news sentence you want to analyze…",
-            key="target_sentence",
-        )
-        st.caption("The sentence the enhanced model will assess.")
-    with right:
-        article_text = st.text_area(
-            "Full news article",
-            height=145,
-            placeholder="Paste the full article so nearby sentences can provide context…",
-            key="article_text",
-        )
-        st.caption("Used to find the target and retrieve neighboring sentences.")
 
-    analyze = st.button("Analyze", type="primary", use_container_width=True,
-                        disabled=not (target_sentence.strip() and article_text.strip()))
+def show_result(biased: int) -> None:
+    st.markdown(f"**{'Biased' if biased >= 50 else 'Non-biased'}**")
+    st.progress(biased, text=f"Biased · {biased}%")
+    st.progress(100 - biased, text=f"Non-biased · {100 - biased}%")
 
-st.write("")
-st.markdown('<div class="panel-title">Live analysis</div>', unsafe_allow_html=True)
-analysis_panel = st.container(border=True)
 
-if analyze:
-    article_sentences = split_sentences(article_text)
-    target_index = locate_target(target_sentence, article_sentences)
-    previous = article_sentences[max(0, target_index - 4):target_index] if target_index is not None else []
-    following = article_sentences[target_index + 1:target_index + 5] if target_index is not None else []
-    context_text = " ".join(previous + following)
-
-    steps = [
-        f"Reading the article and splitting it into {len(article_sentences)} ordered sentences",
-        "Matching the target sentence to its location in the article",
-        "Selecting up to four preceding and four following sentences",
-        "Applying the target–context gated fusion pathway",
-        "Passing the fused representation to the two-class classifier",
-    ]
-    with analysis_panel:
-        progress = st.progress(0, text="Starting analysis…")
-        live_steps = st.empty()
-        for step_index, step in enumerate(steps):
-            live_steps.markdown(
-                "<div class='analysis-box'>" + "".join(
-                    f"<div class='{'step-done' if i < step_index else 'step-active' if i == step_index else 'muted'}'>"
-                    f"{'✓' if i < step_index else '◉' if i == step_index else '○'} &nbsp; {item}</div>"
-                    for i, item in enumerate(steps)
-                ) + "</div>",
-                unsafe_allow_html=True,
-            )
-            progress.progress((step_index + 1) / len(steps), text=step)
-            time.sleep(0.62)
-
-        if target_index is None:
-            st.warning("I couldn't confidently match that target sentence in the article. The demo will still show a result using the sentence and the article text provided.")
-            context_text = article_text
+def show_stage(
+    stage: str,
+    target: str,
+    sentences: list[str],
+    target_index: int | None,
+    match_detail: str,
+    before: list[tuple[int, str]],
+    after: list[tuple[int, str]],
+    demo: DemoCase | None,
+) -> None:
+    st.markdown(f"#### {stage}")
+    baseline, enhanced = st.columns(2, gap="medium")
+    with baseline.container(border=True):
+        st.markdown("**Baseline DA-RoBERTa**")
+        if stage == "Read inputs":
+            st.caption("Target sentence only")
+            show_text(target)
+        elif stage == "Prepare inputs":
+            st.write("The tokenizer converts the target to RoBERTa subword IDs and an attention mask.")
+            st.caption("Target budget · 128 tokens")
+        elif stage == "Encode":
+            st.write("DA-RoBERTa creates one 768-dimensional target representation.")
+            st.code("target IDs + mask → encoder → h_target", language=None)
+        elif stage == "Fuse context":
+            st.write("The classifier receives the target representation directly.")
+            st.code("h_target → classification head", language=None)
         else:
-            st.success(f"Target located in article sentence {target_index + 1} of {len(article_sentences)}.")
+            st.caption("The classification head maps the target representation to two class scores.")
+            if demo is not None:
+                show_result(demo.baseline_biased)
+            else:
+                st.write("Choose a seeded example to see a predefined result.")
 
-        label, biased_score, nonbiased_score = simulated_prediction(target_sentence, context_text)
-        st.divider()
-        result_col, score_col = st.columns([1, 1.25])
-        with result_col:
-            st.markdown("**Enhanced model result**")
-            st.markdown(f"<span class='result-chip'>{label}</span>", unsafe_allow_html=True)
-            st.caption("Illustrative prototype output")
-        with score_col:
-            st.markdown("**Example class scores**")
-            st.write(f"Biased · {biased_score}%")
-            st.progress(biased_score / 100)
-            st.write(f"Non-biased · {nonbiased_score}%")
-            st.progress(nonbiased_score / 100)
-
-        with st.expander("See the context selected for this analysis", expanded=False):
-            st.markdown("**Target sentence**")
-            st.write(target_sentence)
-            st.markdown("**Nearby sentences provided to context fusion**")
-            if previous:
-                st.markdown("*Before the target*\n\n" + "\n\n".join(previous))
-            if following:
-                st.markdown("*After the target*\n\n" + "\n\n".join(following))
+    with enhanced.container(border=True):
+        st.markdown("**Enhanced DA-RoBERTa + GHCF**")
+        if stage == "Read inputs":
+            st.caption(f"Same target sentence · article split into {len(sentences)} sentence(s)")
+            show_text(target)
+            if sentences:
+                with st.expander("Inspect article sentences"):
+                    for index, sentence in enumerate(sentences, start=1):
+                        show_text(f"{index}. {sentence}")
+        elif stage == "Prepare inputs":
             if target_index is None:
-                st.write("Target not matched; article text is used as illustrative context.")
+                st.write(
+                    "Paste an article containing the target sentence to preview its context. "
+                    "The current input has no matched article sentence."
+                )
+            else:
+                st.write(f"Target at sentence {target_index + 1} of {len(sentences)} · {match_detail}")
+                st.caption(
+                    "Up to four sentences before and four after. The target stays in its own input."
+                )
+                for group, nearby in (("Before the target", before), ("After the target", after)):
+                    st.markdown(f"**{group} · {len(nearby)}**")
+                    for index, sentence in nearby:
+                        show_text(f"{index + 1}. {sentence}")
+            st.caption("RoBERTa tokenizes the two inputs separately · 128 target tokens · 384 context tokens")
+        elif stage == "Encode":
+            st.write(
+                "The same encoder processes the target and selected context in separate passes. "
+                "Each produces a 768-dimensional representation."
+            )
+            st.code(
+                "target IDs + mask  → shared encoder → h_target\n"
+                "context IDs + mask → shared encoder → h_context",
+                language=None,
+            )
+        elif stage == "Fuse context":
+            st.write(
+                "GHCF projects the context vector. A learned sigmoid gate uses both representations "
+                "to scale the projected context feature by feature. The model adds this contribution "
+                "to the target and normalizes the result."
+            )
+            st.code(
+                "projected = tanh(W_context · h_context + b_context)\n"
+                "gate      = sigmoid(W_gate · [h_target; projected] + b_gate)\n"
+                "fused     = LayerNorm(h_target + gate ⊙ projected)",
+                language=None,
+            )
+        else:
+            st.caption("The classification head maps the fused representation to two class scores for the target.")
+            if demo is not None:
+                show_result(demo.enhanced_biased)
+            else:
+                st.write("Choose a seeded example to see a predefined result.")
 
-elif not target_sentence.strip() or not article_text.strip():
-    with analysis_panel:
-        st.info("Enter the target sentence and article, then select **Analyze** to view the processing steps and example result.")
-else:
-    with analysis_panel:
-        st.info("Ready to analyze. Select **Analyze** to begin.")
+
+def main() -> None:
+    st.set_page_config(page_title="DA-RoBERTa | Media Bias Analysis", page_icon="📰", layout="wide")
+    st.markdown(
+        """
+        <style>
+          .block-container {max-width: 1120px; padding-top: 2rem; padding-bottom: 2rem;}
+          .input-preview {background: rgba(61, 113, 155, .10); border-left: 3px solid #5485ac;
+            padding: .55rem .8rem; border-radius: 0 6px 6px 0; overflow-wrap: anywhere;}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.title("DA-RoBERTa Media Bias Analysis")
+    st.caption("Compare how sentence-only DA-RoBERTa and DA-RoBERTa with GHCF process the same target.")
+    st.selectbox("Load a seeded example", ["Custom text", *EXAMPLES], key="example_choice", on_change=load_example)
+
+    with st.container(border=True):
+        left, right = st.columns([0.9, 1.1], gap="large")
+        with left:
+            target = clean(st.text_area("Target sentence", height=145, key="target_sentence"))
+        with right:
+            article = clean(st.text_area("Full news article", height=145, key="article_text"))
+            st.caption("Article text supplies the enhanced model’s nearby context.")
+        if st.button("Analyze", type="primary", use_container_width=True, disabled=not target):
+            st.session_state.analyzed_input = (target, article)
+            st.session_state.walkthrough_stage = "All stages"
+
+    st.header("Live analysis")
+    st.info(
+        "Prototype walkthrough. Article splitting, target matching, and context selection run on "
+        "your input. Model stages are diagrams. Class scores are predefined for seeded examples."
+    )
+    if st.session_state.get("analyzed_input") != (target, article):
+        st.caption("Select a seeded example or enter a target sentence, then select Analyze.")
+        return
+
+    sentences = split_sentences(article)
+    target_index, match_detail = locate_target(target, sentences)
+    before, after = [], []
+    if target_index is not None:
+        before = [(index, sentences[index]) for index in range(max(0, target_index - 4), target_index)]
+        after = [(index, sentences[index]) for index in range(target_index + 1, min(len(sentences), target_index + 5))]
+
+    demo = find_demo(target, article)
+    selected = st.radio("Walkthrough stage", ["All stages", *STAGES], horizontal=True, key="walkthrough_stage")
+    for stage in STAGES if selected == "All stages" else [selected]:
+        show_stage(stage, target, sentences, target_index, match_detail, before, after, demo)
+    if demo is not None and selected in ("All stages", "Classify"):
+        st.caption(demo.reading)
+
+
+if __name__ == "__main__":
+    main()
