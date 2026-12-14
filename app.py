@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from html import escape
 from math import exp, sqrt, tanh
@@ -12,12 +12,20 @@ import streamlit as st
 
 
 @dataclass(frozen=True)
+class DemoCue:
+    text: str
+    features: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class DemoCase:
     target: str
     article: str
     target_vector: tuple[float, ...]
     context_vector: tuple[float, ...]
     reading: str
+    target_cues: tuple[DemoCue, ...]
+    context_cues: tuple[DemoCue, ...]
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,17 @@ class FusionTrace:
     fused: tuple[float, ...]
 
 
+@dataclass(frozen=True)
+class Attribution:
+    text: str
+    full_score: float
+    masked_score: float
+
+    @property
+    def contribution(self) -> float:
+        return self.full_score - self.masked_score
+
+
 EXAMPLES = {
     "Biased example": DemoCase(
         target="The mayor’s reckless decision devastated the community, critics said.",
@@ -58,6 +77,15 @@ EXAMPLES = {
             "Both demo outputs are Biased. The target contains evaluative wording, "
             "including ‘reckless’ and ‘devastated’."
         ),
+        target_cues=(
+            DemoCue("reckless", (0.45, 0.00, 0.00)),
+            DemoCue("devastated", (0.50, 0.00, 0.00)),
+            DemoCue("critics", (-0.15, 0.00, 0.00)),
+        ),
+        context_cues=(
+            DemoCue("reduce costs", (-0.25, 0.10, 0.00)),
+            DemoCue("review the plan", (-0.10, 0.00, 0.10)),
+        ),
     ),
     "Non-biased example": DemoCase(
         target="The city council approved the revised transportation budget on Tuesday.",
@@ -70,6 +98,15 @@ EXAMPLES = {
         target_vector=(-0.90, -0.35, -1.10),
         context_vector=(-0.25, 0.00, 0.75),
         reading="Both demo outputs are Non-biased. The target reports a vote in factual terms.",
+        target_cues=(
+            DemoCue("approved", (-0.25, 0.00, 0.00)),
+            DemoCue("revised", (-0.10, 0.00, 0.00)),
+            DemoCue("budget", (-0.15, 0.00, 0.00)),
+        ),
+        context_cues=(
+            DemoCue("allocates funds", (-0.20, 0.15, 0.00)),
+            DemoCue("Officials said", (-0.10, 0.05, 0.00)),
+        ),
     ),
     "Attribution in context": DemoCase(
         target="The rollout was a disaster.",
@@ -85,6 +122,12 @@ EXAMPLES = {
             "The target alone reads as an evaluative statement. The following sentence "
             "attributes it to a resident. The two demo outputs illustrate how this "
             "additional evidence could affect a prediction."
+        ),
+        target_cues=(DemoCue("disaster", (0.75, 0.00, 0.00)),),
+        context_cues=(
+            DemoCue("recorded interview", (-0.15, 0.12, 0.00)),
+            DemoCue("the resident", (-0.45, 0.38, 0.00)),
+            DemoCue("on schedule", (-0.10, 0.00, 0.10)),
         ),
     ),
 }
@@ -182,10 +225,15 @@ def format_vector(vector: tuple[float, ...]) -> str:
     return "[" + ", ".join(f"{value:.3f}" for value in vector) + "]"
 
 
+def bias_probability(biased_logit: float) -> float:
+    exponent = exp(biased_logit)
+    return exponent / (1 + exponent)
+
+
 def show_result(biased_logit: float) -> None:
     # This demo head uses the first feature as the biased logit and a zero non-biased logit.
     exponent = exp(biased_logit)
-    biased_probability = exponent / (exp(0) + exponent)
+    biased_probability = bias_probability(biased_logit)
     biased = round(biased_probability * 100)
     st.markdown(f"**{'Biased' if biased_probability >= 0.5 else 'Non-biased'}**")
     st.code(
@@ -355,6 +403,114 @@ def show_results(demo: DemoCase | None, fusion: FusionTrace | None) -> None:
     st.caption(demo.reading)
 
 
+def remove_cue(vector: tuple[float, ...], cue: DemoCue) -> tuple[float, ...]:
+    return tuple(value - contribution for value, contribution in zip(vector, cue.features))
+
+
+def calculate_attributions(
+    demo: DemoCase, fusion: FusionTrace,
+) -> tuple[list[Attribution], list[Attribution], list[Attribution]]:
+    # Perturb the seeded feature contribution for one cue at a time and reuse the demo classifier.
+    baseline_score = 100 * bias_probability(demo.target_vector[0])
+    enhanced_score = 100 * bias_probability(fusion.fused[0])
+    baseline_target, enhanced_target, enhanced_context = [], [], []
+
+    for cue in demo.target_cues:
+        perturbed = replace(demo, target_vector=remove_cue(demo.target_vector, cue))
+        baseline_target.append(Attribution(
+            cue.text, baseline_score, 100 * bias_probability(perturbed.target_vector[0]),
+        ))
+        enhanced_target.append(Attribution(
+            cue.text, enhanced_score, 100 * bias_probability(calculate_fusion(perturbed).fused[0]),
+        ))
+
+    for cue in demo.context_cues:
+        perturbed = replace(demo, context_vector=remove_cue(demo.context_vector, cue))
+        enhanced_context.append(Attribution(
+            cue.text, enhanced_score, 100 * bias_probability(calculate_fusion(perturbed).fused[0]),
+        ))
+
+    return baseline_target, enhanced_target, enhanced_context
+
+
+def highlighted_evidence(text: str, attributions: list[Attribution]) -> str:
+    if not attributions:
+        return escape(text)
+
+    by_text = {item.text.casefold(): item for item in attributions}
+    alternatives = "|".join(re.escape(item) for item in sorted(by_text, key=len, reverse=True))
+    pattern = re.compile(r"(?<!\w)(?:" + alternatives + r")(?!\w)", re.IGNORECASE)
+    pieces = []
+    position = 0
+    for match in pattern.finditer(text):
+        pieces.append(escape(text[position:match.start()]))
+        score = by_text[match.group().casefold()].contribution
+        direction = "increases-bias" if score > 0 else "decreases-bias" if score < 0 else "neutral-effect"
+        label = f"{score:+.2f} percentage points"
+        pieces.append(
+            f'<mark class="attribution-mark {direction}" title="{label}">'
+            f'{escape(match.group())}<sup> {score:+.2f} pp</sup></mark>'
+        )
+        position = match.end()
+    pieces.append(escape(text[position:]))
+    return "".join(pieces)
+
+
+def show_evidence(text: str, attributions: list[Attribution]) -> None:
+    st.markdown(
+        f'<p class="attribution-text">{highlighted_evidence(text, attributions)}</p>',
+        unsafe_allow_html=True,
+    )
+    ranked = sorted(attributions, key=lambda item: abs(item.contribution), reverse=True)
+    st.table([
+        {
+            "Word or phrase": item.text,
+            "Biased score after removal": f"{item.masked_score:.2f}%",
+            "Contribution": f"{item.contribution:+.2f} pp",
+        }
+        for item in ranked
+    ])
+    if ranked:
+        strongest = ranked[0]
+        st.caption(
+            f"Largest absolute effect: {strongest.text} ({strongest.contribution:+.2f} pp). "
+            f"Calculation: {strongest.full_score:.4f}% − {strongest.masked_score:.4f}% "
+            f"≈ {strongest.contribution:+.2f} percentage points."
+        )
+
+
+def show_attributions(demo: DemoCase | None, fusion: FusionTrace | None, context: ArticleContext) -> None:
+    st.markdown("#### Explain the prediction")
+    if demo is None or fusion is None:
+        st.caption("Choose a seeded example to view its simulated word and context attributions.")
+        return
+
+    st.info(
+        "Simulated word-level attribution. Each highlighted word or phrase has an assigned demo feature "
+        "contribution. Removing that contribution and recomputing the score produces the displayed effect."
+    )
+    st.caption("Contribution = original Biased score − Biased score after removal, in percentage points (pp).")
+    st.markdown(
+        '<p class="attribution-legend"><mark class="attribution-mark increases-bias">+ Raises Biased score</mark> '
+        '<mark class="attribution-mark decreases-bias">− Lowers Biased score</mark></p>',
+        unsafe_allow_html=True,
+    )
+
+    baseline_target, enhanced_target, enhanced_context = calculate_attributions(demo, fusion)
+    baseline, enhanced = st.columns(2, gap="medium")
+    with baseline.container(border=True):
+        st.markdown("**Baseline DA-RoBERTa**")
+        st.caption(f"Target sentence · original Biased score {100 * bias_probability(demo.target_vector[0]):.2f}%")
+        show_evidence(demo.target, baseline_target)
+    with enhanced.container(border=True):
+        st.markdown("**Enhanced DA-RoBERTa + GHCF**")
+        st.caption(f"Target sentence · original Biased score {100 * bias_probability(fusion.fused[0]):.2f}%")
+        show_evidence(demo.target, enhanced_target)
+        if enhanced_context:
+            st.markdown("**Influential surrounding context**")
+            show_evidence(" ".join(context.before + context.after), enhanced_context)
+
+
 def main() -> None:
     st.set_page_config(page_title="DA-RoBERTa | Media Bias Analysis", page_icon="📰", layout="wide")
     st.markdown(
@@ -383,6 +539,15 @@ def main() -> None:
           .analysis-preview ol, .analysis-preview ul {margin:.15rem 0 .4rem; padding-left:1.15rem;}
           .analysis-preview li {margin:0 0 .25rem;}
           .analysis-preview .analysis-input {font-weight:600;}
+          .attribution-text {line-height:2; padding:.6rem; border:1px solid rgba(126, 139, 154, .38);
+            border-radius:7px; overflow-wrap:anywhere;}
+          .attribution-mark {color:inherit; font-weight:600; padding:.1rem .25rem;
+            border-bottom:2px solid; border-radius:4px; box-decoration-break:clone;}
+          .attribution-mark.increases-bias {background:rgba(225, 83, 63, .22); border-color:#d95745;}
+          .attribution-mark.decreases-bias {background:rgba(41, 165, 108, .20); border-color:#29a56c;}
+          .attribution-mark.neutral-effect {background:rgba(126, 139, 154, .16); border-color:#7e8b9a;}
+          .attribution-mark sup {font-size:.73em; white-space:nowrap;}
+          .attribution-legend {display:flex; gap:.75rem; flex-wrap:wrap;}
           @media (max-width:700px) {.analysis-timeline {grid-template-columns:1fr;}}
         </style>
         """,
@@ -442,6 +607,7 @@ def main() -> None:
     update_timeline(len(stages))
     with results.container():
         show_results(demo, fusion)
+        show_attributions(demo, fusion, context)
 
         with st.expander("Review a stage"):
             selected = st.radio("Walkthrough stage", stages, horizontal=True, key="review_stage")
